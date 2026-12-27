@@ -2350,6 +2350,8 @@ ObjectList<Iterator> g_iters;
 // backboardd registers for first match, then for general interest on each
 // service. Delivery races both iterator creation and IOIteratorNext.
 std::mutex g_iter_lock;
+std::mutex g_acm_lock;
+acm::ContextSeeds g_acm_seeds;
 struct NotificationHeader {
   uint32_t size, type;
   uint64_t refs[8];
@@ -7633,12 +7635,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                    (static_cast<uint8_t>(inband[4]) == 0x24 || static_cast<uint8_t>(inband[4]) == 0x34)) {
           // ACMContextCreate (0x24; 0x34 with the flags): a 21-byte answer, as the library
           // reads it: the new context's 16-byte identifier, a flag byte, and 4 bytes it keeps
-          // in the context. Identifiers are only names: the kext's contexts hold no secret
-          // here (no passcode is set, and nothing is verified against one).
+          // in the context. Creating a context does not authenticate its owner.
           if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
           inband_out = 21;
           obytes.assign(21, 0);
-          if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+          std::lock_guard<std::mutex> lock(g_acm_lock);
+          if (!aks::default_random(obytes.data(), 16) || !g_acm_seeds.create(obytes.data())) {
+            out.ret = kIOReturnNoResources;
+            return true;
+          }
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads). No passcode is set, so no
@@ -7647,7 +7652,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   RemoveCredentialsBy..., no output: done;
           //   0x19 GetEnvironmentVariable(id u32) -> kIOReturnNotFound for absent macOS
           //   preboot/SmartCard variables (acm.h), otherwise 4 bytes, 0;
-          //   0x29 ContextGetData(id, type, ...) -> the data, raw: 4 bytes, 0;
+          //   0x29 ContextGetData(id, type, ...) -> size or data (acm.h);
           //   0x33 SEPControl -> a length (u32) and that many bytes (below);
           //   0x13 ContextGetExternalForm(id), no output: the external form is the
           //   identifier itself, which the library copies once the call succeeds;
@@ -7658,7 +7663,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   0x0b ContextVerifyAclConstraint and 0x20 ...ForOperation -> verdict (u32)
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
-            case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+            case 0x02: {
+              std::lock_guard<std::mutex> lock(g_acm_lock);
+              g_acm_seeds.remove(inband.data(), inband.size());
+              inband_out = 0;
+              break;
+            }
+            case 0x05: case 0x06: case 0x09: case 0x13:
               inband_out = 0;
               break;
             case 0x12: case 0x25: {
@@ -7679,13 +7690,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               break;
             }
+            case 0x29: {
+              std::lock_guard<std::mutex> lock(g_acm_lock);
+              switch (g_acm_seeds.read(inband.data(), inband.size(), obytes.data(), inband_out,
+                                       aks::default_random)) {
+                case acm::SeedReply::kInvalid: out.ret = kIOReturnBadArgument; return true;
+                case acm::SeedReply::kMissing: out.ret = kIOReturnNotFound; return true;
+                case acm::SeedReply::kNoSpace: out.ret = kIOReturnNoSpace; return true;
+                case acm::SeedReply::kRandomError: out.ret = kIOReturnNoResources; return true;
+                case acm::SeedReply::kOk:
+                  ILOG(kMissing, "ACM context seed reply: %u bytes", inband_out);
+                  method_reply(obytes.data(), inband_out, oscal);
+                  aks::crypto::secure_zero(obytes.data(), inband_out);
+                  return true;
+                case acm::SeedReply::kOther: break;
+              }
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              break;
+            }
             case 0x19:
               if (acm::absent_env_variable(inband.data(), inband.size())) {
                 out.ret = kIOReturnNotFound;
                 return true;
               }
-              [[fallthrough]];
-            case 0x29:
               if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
               inband_out = 4;
               obytes.assign(4, 0);

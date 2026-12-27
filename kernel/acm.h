@@ -7,6 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <unordered_map>
+
+#include "aks_crypto.h"
 
 namespace idroid::acm {
 
@@ -14,6 +18,60 @@ namespace idroid::acm {
 constexpr size_t kHeaderSize = 8;
 constexpr size_t kContextIdSize = 16;
 constexpr size_t kPrefixSize = kHeaderSize + kContextIdSize;
+
+// iOS 27.2.1 LocalAuthenticationCredentialServices: ContextGetData (0x29)
+// asks for type 13, the context's encryption seed. A 4-byte length request
+// precedes the data request. A zero length makes the client abandon creation
+// of a secure buffer. This is random material, not a verified credential.
+constexpr uint32_t kSeedSize = 32;
+enum class SeedReply { kOther, kInvalid, kMissing, kNoSpace, kRandomError, kOk };
+
+// Process local, serialized by the caller. Keep only live context identifiers
+// and generate the seed lazily. Never put these bytes into the guest volume.
+class ContextSeeds {
+  struct Seed {
+    bool ready = false;
+    uint8_t bytes[kSeedSize]{};
+    ~Seed() { aks::crypto::secure_zero(bytes, sizeof bytes); }
+  };
+  std::unordered_map<std::string, Seed> contexts;
+ public:
+  bool create(const uint8_t* id) {
+    return contexts.size() < 1024 &&
+           contexts.try_emplace(std::string(reinterpret_cast<const char*>(id), kContextIdSize)).second;
+  }
+  void remove(const char* request, size_t size) {
+    if (size == kPrefixSize) contexts.erase(std::string(request + kHeaderSize, kContextIdSize));
+  }
+  SeedReply read(const char* request, size_t size, uint8_t* out, uint32_t& capacity,
+                 bool (*random)(uint8_t*, size_t)) {
+    if (size < kPrefixSize + 4) return SeedReply::kInvalid;
+    uint32_t type;
+    memcpy(&type, request + kPrefixSize, 4);
+    if (type != 13) return SeedReply::kOther;
+    if (size != kPrefixSize + 9 || static_cast<uint8_t>(request[kPrefixSize + 4]) > 1 ||
+        memcmp(request + kPrefixSize + 5, "\0\0\0\0", 4))
+      return SeedReply::kInvalid;
+    auto it = contexts.find(std::string(request + kHeaderSize, kContextIdSize));
+    if (it == contexts.end()) return SeedReply::kMissing;
+    const bool length = request[kPrefixSize + 4] != 0;
+    const uint32_t need = length ? 4 : kSeedSize;
+    if (capacity < need) return SeedReply::kNoSpace;
+    if (length) {
+      memcpy(out, &kSeedSize, 4);
+    } else {
+      auto& seed = it->second;
+      if (!seed.ready && !random(seed.bytes, kSeedSize)) {
+        aks::crypto::secure_zero(seed.bytes, kSeedSize);
+        return SeedReply::kRandomError;
+      }
+      seed.ready = true;
+      memcpy(out, seed.bytes, kSeedSize);
+    }
+    capacity = need;
+    return SeedReply::kOk;
+  }
+};
 
 // The size of the answer to the ratchet's "configuration and status": LocalAuthentication
 // takes exactly this many bytes, and reads the status from offset 0x100 of them.

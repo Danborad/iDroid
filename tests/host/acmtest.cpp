@@ -90,9 +90,52 @@ std::vector<uint8_t> acl_request(uint8_t cmd, const std::vector<uint8_t>& constr
   return v;
 }
 
+void context_seeds() {
+  using namespace idroid::acm;
+  ContextSeeds seeds;
+  std::vector<uint8_t> req{'D','R','C','S',0x29,0,0,2};
+  req.resize(kPrefixSize);
+  req[8] = 1;
+  add(req, 13);
+  req.push_back(1);
+  add(req, 0);
+  const auto* p = reinterpret_cast<const char*>(req.data());
+  uint8_t buf[kSeedSize]{};
+  uint32_t cap = 4;
+  auto rng = [](uint8_t* b, size_t n) {
+    static uint8_t next = 1;
+    memset(b, next++, n);
+    return true;
+  };
+  auto read = [&] { return seeds.read(p, req.size(), buf, cap, rng); };
+  check(read() == SeedReply::kMissing, "unknown context has no seed");
+  check(seeds.create(req.data()+8) && !seeds.create(req.data()+8), "context must be new");
+  check(read() == SeedReply::kOk && cap == 4 && buf[0] == kSeedSize, "seed size query");
+  req[28] = 0;
+  check(read() == SeedReply::kNoSpace, "short seed output rejected");
+  cap = sizeof buf;
+  check(seeds.read(p, req.size(), buf, cap, [](uint8_t*, size_t) {return false;}) ==
+            SeedReply::kRandomError, "RNG failure cannot return a seed");
+  check(read() == SeedReply::kOk && cap == sizeof buf && buf[0] == 1, "seed generated on demand");
+  check(read() == SeedReply::kOk && buf[0] == 1, "seed stable within one context");
+  req[8] = 2;
+  check(seeds.create(req.data()+8) && read() == SeedReply::kOk && buf[0] == 2, "separate contexts");
+  seeds.remove(p, kPrefixSize);
+  check(read() == SeedReply::kMissing, "deleted seed unavailable");
+  req[8] = 1;
+  check(read() == SeedReply::kOk && buf[0] == 1, "deletion isolated");
+  req[28] = 2;
+  check(read() == SeedReply::kInvalid, "bad size flag rejected");
+  req[28] = 1;
+  check(seeds.read(p, req.size()-1, buf, cap, rng) == SeedReply::kInvalid, "short request rejected");
+  req[24] = 7;
+  check(read() == SeedReply::kOther, "unrelated context data is not a seed");
+}
+
 }  // namespace
 
 int main() {
+  context_seeds();
   const auto v16 = env_var(16), v20 = env_var(20), v69 = env_var(69);
   check(v16.size() == 12, "GetEnvironmentVariable request is 12 bytes");
   check(idroid::acm::absent_env_variable(v16.data(), v16.size()), "preboot variable 16 is absent");
