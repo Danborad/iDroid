@@ -35,6 +35,7 @@
 
 #include "aks.h"
 #include "acm.h"
+#include "amfi.h"
 #include "battery.h"
 #include "bluetooth.h"
 #include "carplay_touch.h"
@@ -105,6 +106,7 @@ using mig::Kobj;
 using mig::ReplySpec;
 using mig::Request;
 
+constexpr int32_t kIOReturnError = static_cast<int32_t>(0xe00002bc);
 constexpr int32_t kIOReturnBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
@@ -2004,6 +2006,31 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     name.s = label;
     set_prop(snapshot, "FullName", name);
     return snapshot;
+  }
+  if (g_nodes[node].name == "chosen") {
+    if (const uint32_t mode = amfi::active_boot_mode(); mode != 0) {
+      snapshot = props;
+      Value v;
+      v.t = Value::kData;
+      v.s.resize(4);
+      memcpy(v.s.data(), &mode, 4);
+      set_prop(snapshot, "security-mode-change-enable", std::move(v));
+      return snapshot;
+    }
+  }
+  if (g_nodes[node].name == "options") {
+    if (const uint32_t armed = amfi::armed_boot_mode(); armed != 0) {
+      char buf[16];
+      const int n = snprintf(buf, sizeof buf, "%u", armed);
+      if (n > 0 && static_cast<size_t>(n) < sizeof buf) {
+        snapshot = props;
+        Value v;
+        v.t = Value::kData;
+        v.s.assign(buf, static_cast<size_t>(n));
+        set_prop(snapshot, "security-mode-change-enable", std::move(v));
+        return snapshot;
+      }
+    }
   }
   uint32_t rate_us = 0;
   const bool has_rate = motion_sensor_rate_override(node, &rate_us);
@@ -7717,6 +7744,35 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else {
           out.ret = kIOReturnUnsupported;
           return true;
+        }
+      } else if (cls == "AppleMobileFileIntegrity") {
+        if (selector == 11) {
+          if (async || scalars.size() != 1 || !inband.empty() ||
+              scalar_out != 0 || inband_out != 0 || ool_out != 0) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          const auto r = amfi::arm_security_boot_mode(scalars[0]);
+          if (r == amfi::Result::kInvalid) { out.ret = kIOReturnBadArgument; return true; }
+          if (r != amfi::Result::kOk) {
+            logf("ikernel: AMFI arm security boot mode failed (errno %d)", errno);
+            out.ret = kIOReturnError;
+            return true;
+          }
+          ILOG(kMissing, "AMFI armed security boot mode %llu",
+               static_cast<unsigned long long>(scalars[0]));
+        } else if (selector == 16) {
+          if (async || scalars.size() != 1 || !inband.empty() ||
+              scalar_out != 0 || inband_out != 0 || ool_out != 0) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          if (amfi::complete_security_boot_mode(scalars[0]) != amfi::Result::kOk) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          ILOG(kMissing, "AMFI completed security boot mode %llu",
+               static_cast<unsigned long long>(scalars[0]));
         }
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
