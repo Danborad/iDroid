@@ -6,12 +6,14 @@
 //   scripts/test-host.sh
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include "../../kernel/amfi.h"
 
@@ -40,9 +42,19 @@ std::string read_text(const std::string& p) {
 
 int main() {
   namespace fs = std::filesystem;
-  const fs::path tmp = fs::temp_directory_path() / ("idroid-amfitest-" + std::to_string(getpid()));
+  const char* tmp_base = getenv("TMPDIR");
+  if (!tmp_base || !*tmp_base) {
+    tmp_base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  }
+  std::string tmpl = std::string(tmp_base) + "/idroid-amfitest-XXXXXX";
+  std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+  tmpl_buf.push_back('\0');
+  if (!mkdtemp(tmpl_buf.data())) {
+    perror("mkdtemp");
+    return 1;
+  }
+  const fs::path tmp = tmpl_buf.data();
   std::error_code ec;
-  fs::remove_all(tmp, ec);
   fs::create_directories(tmp / "root");
   fs::create_directories(tmp / "scratch");
 
