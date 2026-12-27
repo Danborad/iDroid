@@ -1735,6 +1735,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // A companion can already have a live face when the phone reopens it.
         // Carousel does not publish SpringBoard's home-ready marker either.
         if (mac || remote != null || homeView || WatchActivity.companion) return connected && (DisplayLink.frames() + linkFrames > 0 || now - connectedAt >= readyAtLatest);
+        // PreBoard needs input before home-ready. Show the guest without telling
+        // installers or other HomeReady observers that SpringBoard is ready.
+        if (connected && !ready && !bootShown && stats != null
+                && stats.showPreBoard(DisplayLink.frames() + linkFrames - linkBaseline)) return true;
         return BootWait.panelReady(connected, ready, bootShown, now - connectedAt, readyAtLatest);
     }
 
@@ -1808,6 +1812,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 frame.copyPixelsFromBuffer(pixels);
                 ++linkFrames;
+                // A still PreBoard page may be the only CPU frame until a touch.
+                if (linkFrames == linkBaseline + 1 && stats != null
+                        && stats.showPreBoard(DisplayLink.frames() + 1)) post(this::keepMoving);
             }
         }
         if (resized) {

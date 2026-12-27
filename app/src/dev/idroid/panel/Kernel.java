@@ -182,6 +182,7 @@ final class Kernel {
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
         java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
+        if (device.ios() && program.isEmpty()) boot.checkPreBoard(home);
         if (device == Device.PHONE && program.isEmpty() && panelEnabled(extra, panelSocket))
             boot.watchPhone(Setup.firstBoot(c));
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";

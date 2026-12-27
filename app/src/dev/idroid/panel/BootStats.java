@@ -2,9 +2,15 @@
 
 package dev.idroid.panel;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+
 /** One local boot. All timestamps are elapsedRealtime milliseconds. */
 final class BootStats {
     final long start;
+    private final long frameBaseline;
+    private volatile boolean preBoard;
     long launched = -1, connected = -1, ready = -1, first = -1, last = -1;
     long sampled = -1, fps = -1;
     int displayHz;
@@ -26,7 +32,7 @@ final class BootStats {
     }
 
     synchronized Waiting waiting(long now) {
-        if (offerAt < 0 || now < offerAt || ready >= 0 || ended()) return null;
+        if (offerAt < 0 || now < offerAt || ready >= 0 || (preBoard && shown) || ended()) return null;
         if (launched < 0) return Waiting.PREPARATION;
         if (connected < 0) return Waiting.PANEL;
         return first < 0 ? Waiting.FRAME : Waiting.HOME;
@@ -242,7 +248,23 @@ final class BootStats {
 
     BootStats(long now, long baseline) {
         start = since = now;
-        frames = baseline;
+        frames = frameBaseline = baseline;
+    }
+
+    // Read before launchd consumes the one-shot file (kernel/amfi.h). In mode 3 the
+    // user has to answer PreBoard before SpringBoard can announce finishedstartup.
+    void checkPreBoard(File home) {
+        File mode = new File(home, "amfi-boot-mode");
+        if (!mode.isFile()) return;
+        try (FileInputStream in = new FileInputStream(mode)) {
+            preBoard = in.read() == '3' && in.read() == '\n' && in.read() == -1;
+        } catch (IOException ignored) {
+            // Fall back to the usual Home Screen wait.
+        }
+    }
+
+    boolean showPreBoard(long frameCount) {
+        return preBoard && frameCount > frameBaseline;
     }
 
     synchronized void sample(long now, long count, int hz) {
