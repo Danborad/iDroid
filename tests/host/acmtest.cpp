@@ -92,7 +92,8 @@ std::vector<uint8_t> acl_request(uint8_t cmd, const std::vector<uint8_t>& constr
 
 void context_seeds() {
   using namespace idroid::acm;
-  ContextSeeds seeds;
+  Contexts contexts;
+  constexpr int32_t owner = 71, peer = 72;
   std::vector<uint8_t> req{'D','R','C','S',0x29,0,0,2};
   req.resize(kPrefixSize);
   req[8] = 1;
@@ -107,29 +108,70 @@ void context_seeds() {
     memset(b, next++, n);
     return true;
   };
-  auto read = [&] { return seeds.read(p, req.size(), buf, cap, rng); };
-  check(read() == SeedReply::kMissing, "unknown context has no seed");
-  check(seeds.create(req.data()+8) && !seeds.create(req.data()+8), "context must be new");
-  check(read() == SeedReply::kOk && cap == 4 && buf[0] == kSeedSize, "seed size query");
+  auto read = [&] { return contexts.read(p, req.size(), buf, cap, rng, owner); };
+  check(read() == DataReply::kMissing, "unknown context has no seed");
+  check(contexts.create(req.data() + 8, owner) && !contexts.create(req.data() + 8, owner), "context must be new");
+  check(read() == DataReply::kOk && cap == 4 && buf[0] == kSeedSize, "seed size query");
   req[28] = 0;
-  check(read() == SeedReply::kNoSpace, "short seed output rejected");
+  check(read() == DataReply::kNoSpace, "short seed output rejected");
   cap = sizeof buf;
-  check(seeds.read(p, req.size(), buf, cap, [](uint8_t*, size_t) {return false;}) ==
-            SeedReply::kRandomError, "RNG failure cannot return a seed");
-  check(read() == SeedReply::kOk && cap == sizeof buf && buf[0] == 1, "seed generated on demand");
-  check(read() == SeedReply::kOk && buf[0] == 1, "seed stable within one context");
+  check(contexts.read(p, req.size(), buf, cap, [](uint8_t*, size_t) {return false;}, owner) ==
+            DataReply::kRandomError, "RNG failure cannot return a seed");
+  check(read() == DataReply::kOk && cap == sizeof buf && buf[0] == 1, "seed generated on demand");
+  check(read() == DataReply::kOk && buf[0] == 1, "seed stable within one context");
   req[8] = 2;
-  check(seeds.create(req.data()+8) && read() == SeedReply::kOk && buf[0] == 2, "separate contexts");
-  seeds.remove(p, kPrefixSize);
-  check(read() == SeedReply::kMissing, "deleted seed unavailable");
+  check(contexts.create(req.data() + 8, owner) && read() == DataReply::kOk && buf[0] == 2, "separate contexts");
+  contexts.remove(p, kPrefixSize, owner);
+  check(read() == DataReply::kMissing, "deleted seed unavailable");
   req[8] = 1;
-  check(read() == SeedReply::kOk && buf[0] == 1, "deletion isolated");
+  check(read() == DataReply::kOk && buf[0] == 1, "deletion isolated");
+  check(contexts.read(p, req.size(), buf, cap, rng, peer) == DataReply::kMissing, "private before export");
+  check(!contexts.export_id(p, kPrefixSize, peer), "only the owner may export");
+  check(contexts.export_id(p, kPrefixSize, owner), "export context");
+  check(contexts.read(p, req.size(), buf, cap, rng, peer) == DataReply::kOk && buf[0] == 1,
+        "peer sees the same seed after export");
   req[28] = 2;
-  check(read() == SeedReply::kInvalid, "bad size flag rejected");
+  check(read() == DataReply::kInvalid, "bad size flag rejected");
   req[28] = 1;
-  check(seeds.read(p, req.size()-1, buf, cap, rng) == SeedReply::kInvalid, "short request rejected");
+  check(contexts.read(p, req.size()-1, buf, cap, rng, owner) == DataReply::kInvalid, "short request rejected");
+  req[24] = 8;
+  check(read() == DataReply::kOther, "unrelated context data is not a seed");
+  req[24] = 5;
+  auto store = req;
+  store[4] = 0x28;
+  store.resize(kPrefixSize + 12);
+  store[28] = 0;
+  auto write = [&](int32_t pid) {
+    return contexts.set_empty(reinterpret_cast<const char*>(store.data()), store.size(), pid);
+  };
+  check(read() == DataReply::kMissing, "unset is distinct from empty");
+  check(write(peer) == DataReply::kMissing, "peer cannot overwrite data");
+  check(write(owner) == DataReply::kOk, "store empty secure buffer");
+  uint32_t length = 1;
+  const auto result = contexts.read(p, req.size(), buf, cap, rng, peer);
+  memcpy(&length, buf, 4);
+  check(result == DataReply::kOk && cap == 4 && !length, "peer can query empty length");
+  req[28] = 0;
+  check(read() == DataReply::kOk && !cap, "zero length read");
   req[24] = 7;
-  check(read() == SeedReply::kOther, "unrelated context data is not a seed");
+  check(read() == DataReply::kMissing, "types are separate");
+  store[24] = 13;
+  check(write(owner) == DataReply::kOther, "seed cannot be replaced");
+  store[24] = 7;
+  store[32] = 1;
+  check(write(owner) == DataReply::kOther, "parameters unsupported");
+  store[32] = 0;
+  store[28] = 1;
+  check(write(owner) == DataReply::kInvalid, "truncated value");
+  store.push_back(0);
+  check(write(owner) == DataReply::kOther, "non-empty value unsupported");
+  store[28] = 0;
+  check(write(owner) == DataReply::kInvalid, "trailing byte rejected");
+  store.pop_back();
+  contexts.release(peer);
+  check(write(owner) == DataReply::kOk, "owner survives peer exit");
+  contexts.release(owner);
+  check(write(owner) == DataReply::kMissing && read() == DataReply::kMissing, "owner exit clears data");
 }
 
 }  // namespace

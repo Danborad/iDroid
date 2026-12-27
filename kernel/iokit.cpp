@@ -2350,8 +2350,11 @@ ObjectList<Iterator> g_iters;
 // backboardd registers for first match, then for general interest on each
 // service. Delivery races both iterator creation and IOIteratorNext.
 std::mutex g_iter_lock;
-std::mutex g_acm_lock;
-acm::ContextSeeds g_acm_seeds;
+struct AcmState {
+  shm::Lock lock;
+  acm::Contexts contexts;
+};
+AcmState* g_acm;
 struct NotificationHeader {
   uint32_t size, type;
   uint64_t refs[8];
@@ -6085,6 +6088,10 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 }  // namespace
 
 void release_process(int32_t pid) {
+  if (g_acm && pid > 0) {
+    shm::Hold hold(g_acm->lock);
+    g_acm->contexts.release(pid);
+  }
   if (!g_buttons || pid <= 0) return;
   shm::Hold hold(g_buttons->lock);
   g_buttons->touches.release_process(pid, [] {
@@ -7639,8 +7646,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (inband_out < 21) { out.ret = kIOReturnBadArgument; return true; }
           inband_out = 21;
           obytes.assign(21, 0);
-          std::lock_guard<std::mutex> lock(g_acm_lock);
-          if (!aks::default_random(obytes.data(), 16) || !g_acm_seeds.create(obytes.data())) {
+          shm::Hold hold(g_acm->lock);
+          if (!aks::default_random(obytes.data(), 16) ||
+              !g_acm->contexts.create(obytes.data(), proc::self_pid())) {
             out.ret = kIOReturnNoResources;
             return true;
           }
@@ -7652,6 +7660,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   RemoveCredentialsBy..., no output: done;
           //   0x19 GetEnvironmentVariable(id u32) -> kIOReturnNotFound for absent macOS
           //   preboot/SmartCard variables (acm.h), otherwise 4 bytes, 0;
+          //   0x28 ContextSetData(id, type, ...) -> empty secure buffers only;
           //   0x29 ContextGetData(id, type, ...) -> size or data (acm.h);
           //   0x33 SEPControl -> a length (u32) and that many bytes (below);
           //   0x13 ContextGetExternalForm(id), no output: the external form is the
@@ -7664,12 +7673,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02: {
-              std::lock_guard<std::mutex> lock(g_acm_lock);
-              g_acm_seeds.remove(inband.data(), inband.size());
+              shm::Hold hold(g_acm->lock);
+              g_acm->contexts.remove(inband.data(), inband.size(), proc::self_pid());
               inband_out = 0;
               break;
             }
-            case 0x05: case 0x06: case 0x09: case 0x13:
+            case 0x13: {
+              shm::Hold hold(g_acm->lock);
+              if (!g_acm->contexts.export_id(inband.data(), inband.size(), proc::self_pid())) {
+                out.ret = kIOReturnNotFound;
+                return true;
+              }
+              inband_out = 0;
+              break;
+            }
+            case 0x05: case 0x06: case 0x09:
               inband_out = 0;
               break;
             case 0x12: case 0x25: {
@@ -7690,24 +7708,36 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               }
               break;
             }
-            case 0x29: {
-              std::lock_guard<std::mutex> lock(g_acm_lock);
-              switch (g_acm_seeds.read(inband.data(), inband.size(), obytes.data(), inband_out,
-                                       aks::default_random)) {
-                case acm::SeedReply::kInvalid: out.ret = kIOReturnBadArgument; return true;
-                case acm::SeedReply::kMissing: out.ret = kIOReturnNotFound; return true;
-                case acm::SeedReply::kNoSpace: out.ret = kIOReturnNoSpace; return true;
-                case acm::SeedReply::kRandomError: out.ret = kIOReturnNoResources; return true;
-                case acm::SeedReply::kOk:
-                  ILOG(kMissing, "ACM context seed reply: %u bytes", inband_out);
+            case 0x28: case 0x29: {
+              const bool write = inband[4] == 0x28;
+              acm::DataReply result;
+              {
+                shm::Hold hold(g_acm->lock);
+                const int32_t pid = proc::self_pid();
+                result = write ? g_acm->contexts.set_empty(inband.data(), inband.size(), pid)
+                               : g_acm->contexts.read(inband.data(), inband.size(), obytes.data(),
+                                                      inband_out, aks::default_random, pid);
+              }
+              switch (result) {
+                case acm::DataReply::kInvalid: out.ret = kIOReturnBadArgument; return true;
+                case acm::DataReply::kMissing: out.ret = kIOReturnNotFound; return true;
+                case acm::DataReply::kNoSpace: out.ret = kIOReturnNoSpace; return true;
+                case acm::DataReply::kRandomError: out.ret = kIOReturnNoResources; return true;
+                case acm::DataReply::kOk:
+                  if (write) {
+                    inband_out = 0;
+                    break;
+                  }
                   method_reply(obytes.data(), inband_out, oscal);
                   aks::crypto::secure_zero(obytes.data(), inband_out);
                   return true;
-                case acm::SeedReply::kOther: break;
+                case acm::DataReply::kOther:
+                  if (write) { out.ret = kIOReturnUnsupported; return true; }
+                  if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+                  inband_out = 4;
+                  obytes.assign(4, 0);
+                  break;
               }
-              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
-              inband_out = 4;
-              obytes.assign(4, 0);
               break;
             }
             case 0x19:
@@ -7829,6 +7859,7 @@ void set_serial(const char* serial) {
 }
 
 void init() {
+  g_acm = shm::make<AcmState>();
   g_latest_motion = shm::make<LatestMotion>();
   g_latest_compass_motion = shm::make<LatestCompassMotion>();
 }
