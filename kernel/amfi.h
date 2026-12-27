@@ -199,16 +199,13 @@ inline bool init_state(State* state, const char* state_path, bool consume_for_bo
   if (st == detail::ReadStatus::kNotFound) return true;
   if (st == detail::ReadStatus::kIoError) return false;
 
-  if (st == detail::ReadStatus::kOk && g_state) {
+  // Only the boot that consumed the request may expose it to the guest.
+  if (unlink(g_state_path.c_str()) != 0) return errno == ENOENT;
+  const std::string dir = detail::parent_dir_of(g_state_path.c_str());
+  if (!dir.empty()) (void)detail::fsync_dir(dir);
+  if (st == detail::ReadStatus::kOk && g_state)
     g_state->active_mode.store(mode, std::memory_order_release);
-    g_state->complete.store(0, std::memory_order_release);
-  }
-  const bool removed = (unlink(g_state_path.c_str()) == 0 || errno == ENOENT);
-  if (removed) {
-    const std::string dir = detail::parent_dir_of(g_state_path.c_str());
-    if (!dir.empty()) (void)detail::fsync_dir(dir);
-  }
-  return removed;
+  return true;
 }
 
 inline Result arm_security_boot_mode(uint64_t raw_mode) {
@@ -231,8 +228,10 @@ inline Result arm_security_boot_mode(uint64_t raw_mode) {
 }
 
 inline Result complete_security_boot_mode(uint64_t raw_mode) {
-  if (raw_mode > UINT32_MAX) return Result::kInvalid;
-  if (g_state) g_state->complete.store(1, std::memory_order_release);
+  // Completion is for the current boot, never for a request armed for the next one.
+  if (!g_state || raw_mode == 0 || raw_mode != g_state->active_mode.load(std::memory_order_acquire))
+    return Result::kInvalid;
+  g_state->complete.store(1, std::memory_order_release);
   return Result::kOk;
 }
 

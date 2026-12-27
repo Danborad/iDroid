@@ -74,6 +74,8 @@ int main() {
   check(active_boot_mode() == 0, "cold boot active_mode is 0");
   check(armed_boot_mode() == 0, "cold boot armed_mode is 0");
   check(!boot_mode_complete(), "cold boot complete is false");
+  check(complete_security_boot_mode(0) == Result::kInvalid, "no completion of mode zero");
+  check(complete_security_boot_mode(3) == Result::kInvalid, "no completion on an ordinary boot");
 
   // 2. Reject out-of-range scalars without creating state file
   check(arm_security_boot_mode(static_cast<uint64_t>(UINT32_MAX) + 1) == Result::kInvalid,
@@ -89,6 +91,8 @@ int main() {
   check(read_text(normal_path) == "3\n", "state file contains decimal mode");
   check(armed_boot_mode() == 3, "armed_mode reflects 3");
   check(active_boot_mode() == 0, "active_mode stays 0 until reboot");
+  check(complete_security_boot_mode(3) == Result::kInvalid && !boot_mode_complete(),
+        "arming alone does not allow completion");
   struct stat st{};
   check(stat(normal_path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
         "state file has mode 0600");
@@ -108,6 +112,8 @@ int main() {
   check(!file_exists(normal_path), "second boot deletes consumed state file");
 
   // 6. Completing boot mode marks complete=true
+  check(complete_security_boot_mode(1) == Result::kInvalid && !boot_mode_complete(),
+        "a different mode cannot complete the request");
   check(complete_security_boot_mode(3) == Result::kOk, "complete(3) succeeds");
   check(boot_mode_complete(), "complete(3) sets boot_mode_complete");
 
