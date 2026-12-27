@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Sun, 27 Dec 2026 20:18:59 +0800
+Subject: [PATCH] Runtime: add bounded in-memory cache for decoded translations
+ and render records
+
+On warm boots, pipeline::loaded() and Caches::record() hit the on-disk
+store on every pipeline creation without an in-memory front-end. Even
+when multiple render pipelines share the same vertex or fragment
+FunctionCompileKey (e.g. Core Animation shaders across different pixel
+formats or blend states), each lookup opened a loose file in a ~4,200
+file directory and re-ran SHA-256 verification, FunctionArtifact
+deserialization, key re-hashing, and SPIR-V relocatable scanning
+synchronously on the compile thread before replying to the guest.
+
+Add a per-device bounded in-memory front-end (HotCache, 512
+CompiledFunction Arc entries and 1,024 Lowerings records) in Caches,
+active when a cache store is configured. Populate it on disk hits and
+fresh translations/records, and evict stale records on
+RenderRecordsStale. Reusing the same CompiledFunction Arc also preserves
+its LastRelocation cache across pipelines.
+
+Measured on Adreno 840 (warm cache, 120 Hz + 3x):
+- rt-cache-lookup-ns: 1,242.1 ms -> 619.7 ms (-50%), max 42.1 ms -> 17.3 ms (-59%)
+- pipeline-create-replies-over-16ms: 57 -> 24 (-58%)
+- pipeline-create-reply-ns: 3,155.6 ms -> 2,078.0 ms (-34%)
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs    | 118 +++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/pipeline.rs |  14 ++-
+ crates/metal2vulkan-runtime/src/render.rs   |   1 +
+ 3 files changed, 127 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 22affc366910320c6230c0b2e22038835947e1ad..8a09d5aee575a0e427d1d26df9095b36bbc6704c 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -186,7 +186,9 @@ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
+ use metal2vulkan::error::PartialThreadgroupsCause;
+-use std::collections::{BTreeMap, HashSet, VecDeque};
++use metal2vulkan::library::CompiledFunction;
++use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
++use std::hash::Hash;
+ use std::fs::{self, File};
+ use std::io::{self, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+@@ -1404,10 +1406,61 @@ pub(crate) fn read_topologies(bytes: &[u8], digest: &Hash256) -> Option<u8> {
+     .then_some(mask)
+ }
+ 
++/// Bounded in-memory cache for decoded lowered functions and render records on a live `Device`.
++/// Avoids repeated disk `open`/`read`, SHA-256 verification, deserialization, and SPIR-V scanning
++/// when multiple render pipelines share the same vertex/fragment shaders or records.
++const HOT_TRANSLATIONS_CAP: usize = 512;
++const HOT_RECORDS_CAP: usize = 1024;
++
++struct HotCache<K, V> {
++    cap: usize,
++    entries: HashMap<K, V>,
++    order: VecDeque<K>,
++}
++
++impl<K: Eq + Hash + Copy, V: Clone> HotCache<K, V> {
++    fn new(cap: usize) -> Self {
++        Self {
++            cap,
++            entries: HashMap::new(),
++            order: VecDeque::new(),
++        }
++    }
++
++    fn get(&self, key: &K) -> Option<V> {
++        self.entries.get(key).cloned()
++    }
++
++    fn insert(&mut self, key: K, value: V) {
++        if let Some(slot) = self.entries.get_mut(&key) {
++            *slot = value;
++            return;
++        }
++        while self.entries.len() >= self.cap {
++            let Some(evict) = self.order.pop_front() else {
++                break;
++            };
++            self.entries.remove(&evict);
++        }
++        self.entries.insert(key, value);
++        self.order.push_back(key);
++    }
++
++    fn remove(&mut self, key: &K) {
++        if self.entries.remove(key).is_some() {
++            self.order.retain(|k| k != key);
++        }
++    }
++}
++
+ /// A device's caches: the lowerings in the store, and the `VkPipelineCache` every `VkPipeline`
+ /// is made through, with its blob.
+ pub(crate) struct Caches {
+     store: Option<Arc<Store>>,
++    /// In-memory front-end for decoded `CompiledFunction`s keyed by `FunctionCompileKey` digest.
++    hot_translations: Mutex<HotCache<Hash256, CompiledFunction>>,
++    /// In-memory front-end for render content `Lowerings` records keyed by `(content, extended)`.
++    hot_records: Mutex<HotCache<(Hash256, bool), Lowerings>>,
+     /// The cache directory, where there is one.
+     dir: Option<PathBuf>,
+     /// The device's blob in it, named once the reaper has read the device's header.
+@@ -1616,6 +1669,7 @@ pub(crate) fn keep_record(
+     (content, extended): (&Hash256, bool),
+     lowerings: &Lowerings,
+ ) {
++    core.caches.remember_record((*content, extended), *lowerings);
+     keep(
+         core,
+         Caches::record_file(content, extended),
+@@ -1887,6 +1941,8 @@ impl Caches {
+         Caches {
+             store: dir
+                 .map(|dir| Store::open(dir.to_owned(), cap, counters.clone(), Versions::BUILT)),
++            hot_translations: Mutex::new(HotCache::new(HOT_TRANSLATIONS_CAP)),
++            hot_records: Mutex::new(HotCache::new(HOT_RECORDS_CAP)),
+             dir: dir.map(Path::to_owned),
+             blob: OnceLock::new(),
+             header: OnceLock::new(),
+@@ -2084,8 +2140,38 @@ impl Caches {
+     /// where the store holds one that reads as its record ([`read_record`]); bytes that do not are
+     /// removed, a miss.
+     pub(crate) fn record(&self, content: &Hash256, extended: bool) -> Option<Lowerings> {
++        let store = self.store.as_ref()?;
++        let key = (*content, extended);
++        if let Some(hit) = lock(&self.hot_records).get(&key) {
++            return Some(hit);
++        }
+         let file = Caches::record_file(content, extended);
+-        (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content))
++        let found = store.get(&file, |bytes| read_record(bytes, content))?;
++        lock(&self.hot_records).insert(key, found);
++        Some(found)
++    }
++
++    pub(crate) fn remember_record(&self, key: (Hash256, bool), lowerings: Lowerings) {
++        if self.store.is_some() {
++            lock(&self.hot_records).insert(key, lowerings);
++        }
++    }
++
++    pub(crate) fn evict_record(&self, content: &Hash256, extended: bool) {
++        lock(&self.hot_records).remove(&(*content, extended));
++    }
++
++    pub(crate) fn hot_translation(&self, key: &Hash256) -> Option<CompiledFunction> {
++        if self.store.is_none() {
++            return None;
++        }
++        lock(&self.hot_translations).get(key)
++    }
++
++    pub(crate) fn remember_translation(&self, key: Hash256, compiled: CompiledFunction) {
++        if self.store.is_some() {
++            lock(&self.hot_translations).insert(key, compiled);
++        }
+     }
+ 
+     /// The file, under a generation, holding observed secondary topologies for a render content
+@@ -2831,3 +2917,31 @@ fn look_in_checks_active_creations_before_timestamps_and_prioritizes_wakeups() {
+         Some(Duration::from_nanos(QUIET_NANOS))
+     );
+ }
++
++#[test]
++fn hot_cache_bounds_entries_and_evicts_removed() {
++    let mut cache = HotCache::new(2);
++    cache.insert(1u32, 10u32);
++    cache.insert(2u32, 20u32);
++    assert_eq!(cache.get(&1), Some(10));
++    assert_eq!(cache.get(&2), Some(20));
++
++    // Updating an existing key keeps capacity and does not duplicate order entries.
++    cache.insert(1u32, 11u32);
++    assert_eq!(cache.get(&1), Some(11));
++    assert_eq!(cache.order.len(), 2);
++
++    // Inserting past capacity evicts the oldest entry.
++    cache.insert(3u32, 30u32);
++    assert_eq!(cache.get(&1), None);
++    assert_eq!(cache.get(&2), Some(20));
++    assert_eq!(cache.get(&3), Some(30));
++
++    // Removing a key cleans both map and FIFO queue.
++    cache.remove(&2);
++    assert_eq!(cache.get(&2), None);
++    assert_eq!(cache.order.len(), 1);
++    cache.insert(4u32, 40u32);
++    assert_eq!(cache.get(&3), Some(30));
++    assert_eq!(cache.get(&4), Some(40));
++}
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 6714112110fda6beb4639ccf56f4b573e3890133..a6ccb2797e12ef28d3f1e753adb34427dd8ea069 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1933,11 +1933,16 @@ fn made(
+ /// The lowering of `FunctionCompileKey` digest `key` a device kept in the cache directory, where
+ /// its bytes decode for that key; not counted.
+ pub(crate) fn loaded(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
++    if let Some(hit) = core.caches.hot_translation(key) {
++        return Some(hit);
++    }
+     let translator = &core.translator;
+-    let key = FunctionCompileKey::new(*key);
+-    (core.caches).translation(key.digest(), |bytes| {
+-        CompiledFunction::from_bytes_for_key(bytes, &key, translator).ok()
+-    })
++    let compile_key = FunctionCompileKey::new(*key);
++    let loaded = (core.caches).translation(compile_key.digest(), |bytes| {
++        CompiledFunction::from_bytes_for_key(bytes, &compile_key, translator).ok()
++    })?;
++    core.caches.remember_translation(*key, loaded.clone());
++    Some(loaded)
+ }
+ 
+ /// The kernel `function` lowered under `inputs`: the lowering a device kept in the cache directory
+@@ -1973,6 +1978,7 @@ fn lower_anew(
+     });
+     core.note_entries();
+     let lowered = lowered?;
++    core.caches.remember_translation(*key.digest(), lowered.clone());
+     cache::keep_translation(core, key.digest(), lowered.to_bytes());
+     Ok(lowered)
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 22a10890da37d3ad486eab984e3c58b1ef607e0f..c1048d1ca916358f7dabab3fd9acb723863ab7b8 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2966,6 +2966,7 @@ fn recorded(
+         .iter()
+         .any(|s| matches!(s, Some(None)))
+     {
++        core.caches.evict_record(content, extended);
+         core.counters.count(Metric::RenderRecordsStale);
+         return None;
+     }
