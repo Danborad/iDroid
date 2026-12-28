@@ -98,6 +98,7 @@ EXPECTED_HOST_ORDER = [
     "regiontest",
     "akstest",
     "acmtest",
+    "amfitest",
     "commpagetest",
     "countertest",
     "aiotest",
