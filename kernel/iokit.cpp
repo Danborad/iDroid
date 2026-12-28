@@ -2007,6 +2007,9 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     set_prop(snapshot, "FullName", name);
     return snapshot;
   }
+  // iOS 27.2.1 (24B156), AppleMobileFileIntegrity's AMFIGetSecurityBootMode
+  // and AMFIGetSecurityBootModeArmed read this property from chosen (a
+  // native u32) and options (decimal bytes), respectively.
   if (g_nodes[node].name == "chosen") {
     if (const uint32_t mode = amfi::active_boot_mode(); mode != 0) {
       snapshot = props;
@@ -7808,6 +7811,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       } else if (cls == "AppleMobileFileIntegrity") {
+        // Observed on iOS 27.2.1 (24B156) during an enterprise profile
+        // restart: AMFIArmSecurityBootMode (11) and AMFICompleteSecurityBootMode
+        // (16) are synchronous, one scalar mode in and no outputs.
         if (selector == 11) {
           if (async || scalars.size() != 1 || !inband.empty() ||
               scalar_out != 0 || inband_out != 0 || ool_out != 0) {
@@ -7816,7 +7822,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           const auto r = amfi::arm_security_boot_mode(scalars[0]);
           if (r == amfi::Result::kInvalid) { out.ret = kIOReturnBadArgument; return true; }
-          if (r != amfi::Result::kOk) {
+          if (r == amfi::Result::kPublishedUnsynced) {
+            logf("ikernel: AMFI boot request updated but directory sync failed");
+          } else if (r != amfi::Result::kOk) {
             logf("ikernel: AMFI arm security boot mode failed (errno %d)", errno);
             out.ret = kIOReturnError;
             return true;

@@ -1699,12 +1699,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             splashFade = 0;
             if (!bootShown && splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) splashStart = now;
         } else if (splashStart != 0) {
-            if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000)) {
+            if (splashFade == 0 && homeShown(now) && now - splashStart >= (long) (BootAnimation.INTRO * 1000))
                 splashFade = now;
-                // A single CPU frame can start the fade after the animation fell
-                // still. PreBoard may not draw again until the user touches it.
-                post(this::keepMoving);
-            }
             if (splashFade != 0 && now - splashFade >= SPLASH_FADE_MS) {
                 splashStart = splashFade = 0;
                 // A lock/wake want recorded under the splash decides now.
@@ -1739,10 +1735,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // A companion can already have a live face when the phone reopens it.
         // Carousel does not publish SpringBoard's home-ready marker either.
         if (mac || remote != null || homeView || WatchActivity.companion) return connected && (DisplayLink.frames() + linkFrames > 0 || now - connectedAt >= readyAtLatest);
-        // PreBoard needs input before home-ready. Show the guest without telling
-        // installers or other HomeReady observers that SpringBoard is ready.
-        if (connected && !ready && !bootShown && stats != null
-                && stats.showPreBoard(DisplayLink.frames() + linkFrames - linkBaseline)) return true;
         return BootWait.panelReady(connected, ready, bootShown, now - connectedAt, readyAtLatest);
     }
 

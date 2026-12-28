@@ -2,11 +2,6 @@
 
 package dev.idroid.panel;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-
 public class BootStatsTest {
     private static void expect(BootStats b, long at, BootStats.Waiting expected) {
         if (b.help(at) != expected)
@@ -73,35 +68,7 @@ public class BootStatsTest {
                 : java.util.Arrays.asList(line.split(" ")));
     }
 
-    private static void preBoard() throws IOException {
-        Path home = Files.createTempDirectory("preboard");
-        Path marker = home.resolve("amfi-boot-mode");
-        try {
-            for (String mode : new String[]{null, "0\n", "1\n", "3", "3\nextra", "3\n"}) {
-                if (mode != null) Files.write(marker, mode.getBytes(StandardCharsets.US_ASCII));
-                BootStats boot = new BootStats(0, 80);
-                boot.checkPreBoard(home.toFile());
-                Files.deleteIfExists(marker);
-                boolean prompt = "3\n".equals(mode);
-                if (boot.showPreBoard(80) || boot.showPreBoard(81) != prompt)
-                    throw new AssertionError("early panel for mode " + mode);
-                boot.watchPhone(false);
-                boot.launched = 10;
-                boot.connection(15);
-                boot.sample(20, 81, 60);
-                expect(boot, 61000, BootStats.Waiting.HOME);
-                boot.show();
-                expect(boot, 61000, prompt ? null : BootStats.Waiting.HOME);
-                if (boot.ready >= 0) throw new AssertionError("must not signal Home");
-            }
-        } finally {
-            Files.deleteIfExists(marker);
-            Files.delete(home);
-        }
-    }
-
-    public static void main(String[] args) throws IOException {
-        preBoard();
+    public static void main(String[] args) {
         if (!Boolean.TRUE.equals(BootStats.macPanelPortrait("650x1440@144")))
             throw new AssertionError("running portrait panel");
         if (!Boolean.FALSE.equals(BootStats.macPanelPortrait("1440x650@144")))

@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <new>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,6 +39,41 @@ bool file_exists(const std::string& p) {
 std::string read_text(const std::string& p) {
   std::ifstream in(p, std::ios::binary);
   return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void concurrent_updates(const std::string& path) {
+  // Mirror the shared state inherited across guest processes. Repeatedly
+  // race arm against disarm, checking the two observables after both return.
+  void* pages = mmap(nullptr, sizeof(State), PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  check(pages != MAP_FAILED, "map shared AMFI state");
+  if (pages == MAP_FAILED) return;
+  auto* state = new (pages) State{};
+  check(init_state(state, path.c_str(), false), "initialize shared state");
+  for (int i = 0; i < 12; ++i) {
+    const pid_t child = fork();
+    if (child == 0) {
+      idroid::shm::reset_after_fork();
+      _exit(arm_security_boot_mode(0) == Result::kOk ? 0 : 1);
+    }
+    if (child < 0) {
+      check(false, "fork concurrent disarm");
+      break;
+    }
+    const auto armed = arm_security_boot_mode(3);
+    int status = 0;
+    pid_t waited;
+    do {
+      waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    check(armed == Result::kOk && waited == child && WIFEXITED(status) && !WEXITSTATUS(status),
+          "competing updates both succeeded");
+    check(armed_boot_mode() == 3 ? read_text(path) == "3\n"
+                                 : armed_boot_mode() == 0 && !file_exists(path),
+          "pending property agrees with the surviving request");
+  }
+  init_state(nullptr, nullptr, false);
+  munmap(pages, sizeof(State));
 }
 
 }  // namespace
@@ -155,6 +193,22 @@ int main() {
   check(file_exists(scratch_path), "scratch state file exists in scratch dir");
   check(!file_exists(normal_path), "normal path untouched by scratch arm");
 
+  // 11. Once published, a failed directory sync cannot roll back an entry.
+  auto fail_sync = [](const std::string&) { errno = EIO; return false; };
+  check(arm_security_boot_mode(1, fail_sync) == Result::kPublishedUnsynced &&
+            armed_boot_mode() == 1 && read_text(scratch_path) == "1\n",
+        "directory sync failure on replacement keeps the new mode visible");
+  check(arm_security_boot_mode(0, fail_sync) == Result::kPublishedUnsynced &&
+            armed_boot_mode() == 0 && !file_exists(scratch_path),
+        "directory sync failure on disarm leaves no request");
+  check(arm_security_boot_mode(3, fail_sync) == Result::kPublishedUnsynced &&
+            armed_boot_mode() == 3 && read_text(scratch_path) == "3\n",
+        "directory sync failure on creation keeps the new mode visible");
+  State next{};
+  check(init_state(&next, scratch_path.c_str(), true) && active_boot_mode() == 3,
+        "next guest boot consumes the published request");
+
+  concurrent_updates(normal_path);
   fs::remove_all(tmp, ec);
   if (failures) {
     printf("%d failure(s)\n", failures);
