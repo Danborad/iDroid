@@ -19,11 +19,14 @@
 #include <unistd.h>
 #include <vector>
 
+#include "shm.h"
+
 namespace idroid::amfi {
 
 constexpr const char* kBootModeFileName = "amfi-boot-mode";
 
 struct State {
+  shm::Lock update_lock;
   std::atomic<uint32_t> active_mode{0};
   std::atomic<uint32_t> armed_mode{0};
   std::atomic<uint32_t> complete{0};
@@ -33,6 +36,7 @@ enum class Result {
   kOk,
   kInvalid,
   kIoError,
+  kPublishedUnsynced,  // visible in this session, durability across host power loss uncertain
 };
 
 inline State* g_state = nullptr;
@@ -161,8 +165,6 @@ inline bool write_boot_mode_atomic(const std::string& dst, uint32_t mode) {
     errno = err;
     return false;
   }
-  const std::string dir = parent_dir_of(dst.c_str());
-  if (dir.empty() || !fsync_dir(dir)) return false;
   return true;
 }
 
@@ -208,23 +210,29 @@ inline bool init_state(State* state, const char* state_path, bool consume_for_bo
   return true;
 }
 
-inline Result arm_security_boot_mode(uint64_t raw_mode) {
+inline Result arm_security_boot_mode(uint64_t raw_mode,
+                                     bool (*sync_dir)(const std::string&) = detail::fsync_dir) {
   if (raw_mode > UINT32_MAX) return Result::kInvalid;
-  if (g_state_path.empty()) {
+  if (!g_state || g_state_path.empty()) {
     errno = EINVAL;
     return Result::kIoError;
   }
+  // Serialize writers across guest processes. Otherwise a disarm can land
+  // between another writer's rename and its publication of the options value.
+  shm::Hold hold(g_state->update_lock);
   const uint32_t mode = static_cast<uint32_t>(raw_mode);
   if (mode == 0) {
     if (unlink(g_state_path.c_str()) != 0 && errno != ENOENT) return Result::kIoError;
-    const std::string dir = detail::parent_dir_of(g_state_path.c_str());
-    if (!dir.empty()) (void)detail::fsync_dir(dir);
-    if (g_state) g_state->armed_mode.store(0, std::memory_order_release);
-    return Result::kOk;
+  } else if (!detail::write_boot_mode_atomic(g_state_path, mode)) {
+    return Result::kIoError;
   }
-  if (!detail::write_boot_mode_atomic(g_state_path, mode)) return Result::kIoError;
-  if (g_state) g_state->armed_mode.store(mode, std::memory_order_release);
-  return Result::kOk;
+
+  // Rename/unlink commits the change for the next guest boot, even if the
+  // host cannot subsequently make the directory entry durable. Never report
+  // the old request (or a failed arm) when the new one is already visible.
+  g_state->armed_mode.store(mode, std::memory_order_release);
+  const std::string dir = detail::parent_dir_of(g_state_path.c_str());
+  return !dir.empty() && sync_dir(dir) ? Result::kOk : Result::kPublishedUnsynced;
 }
 
 inline Result complete_security_boot_mode(uint64_t raw_mode) {
